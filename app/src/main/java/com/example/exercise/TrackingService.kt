@@ -12,12 +12,17 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.google.android.gms.location.*
+import com.example.exercise.data.AppDatabase
+import com.example.exercise.data.Workout
+import com.example.exercise.data.WorkoutPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import com.example.exercise.prefs.UserPreferences
+import kotlinx.coroutines.flow.first
 
 class TrackingService : Service() {
     private val serviceScope = CoroutineScope(Dispatchers.Main)
@@ -27,6 +32,7 @@ class TrackingService : Service() {
     private var lastLocation: Location? = null
     private var distanceMeters: Double = 0.0
     private var isPaused: Boolean = false
+    private val path: MutableList<Location> = mutableListOf()
 
     private val _events = MutableStateFlow(TrackingEvent(0L, 0.0))
     val events = _events.asStateFlow()
@@ -82,6 +88,34 @@ class TrackingService : Service() {
     private fun stopTracking() {
         stopLocationUpdates()
         stopTicker()
+        val end = System.currentTimeMillis()
+        val duration = _events.value.elapsedMs
+        val distance = _events.value.distanceMeters
+        // persist asynchronously
+        serviceScope.launch(Dispatchers.IO) {
+            val db = AppDatabase.get(this@TrackingService)
+            val workoutId = db.workoutDao().insert(
+                Workout(
+                    startTimeMs = startTimestampMs,
+                    endTimeMs = end,
+                    durationMs = duration,
+                    distanceMeters = distance,
+                )
+            )
+            if (path.isNotEmpty()) {
+                val points = path.map { loc ->
+                    WorkoutPoint(
+                        workoutId = workoutId,
+                        timestampMs = loc.time,
+                        latitude = loc.latitude,
+                        longitude = loc.longitude,
+                        altitude = if (loc.hasAltitude()) loc.altitude else null,
+                        accuracy = if (loc.hasAccuracy()) loc.accuracy else null,
+                    )
+                }
+                db.workoutPointDao().insertAll(points)
+            }
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -117,11 +151,25 @@ class TrackingService : Service() {
                     for (loc in result.locations) {
                         lastLocation?.let { last ->
                             val delta = last.distanceTo(loc).toDouble()
-                            if (delta >= 0.5) {
-                                distanceMeters += delta
+                            // basic smoothing against jumps and auto-pause
+                            if (delta in 0.5..50.0) {
+                                val speedMs = if (loc.hasSpeed()) loc.speed.toDouble() else delta / 2.0
+                                serviceScope.launch(Dispatchers.IO) {
+                                    val prefs = UserPreferences(this@TrackingService).flow.first()
+                                    if (prefs.autoPause && speedMs < prefs.autoPauseSpeedMs) {
+                                        // do not accumulate distance when below threshold
+                                    } else {
+                                        distanceMeters += delta
+                                        path.add(loc)
+                                        lastLocation = loc
+                                    }
+                                }
                             }
                         }
-                        lastLocation = loc
+                        if (lastLocation == null) {
+                            lastLocation = loc
+                            path.add(loc)
+                        }
                     }
                 }
             }
@@ -148,6 +196,12 @@ class TrackingService : Service() {
             this, 0, launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0)
         )
+        val pauseIntent = Intent(this, TrackingService::class.java).apply { action = ACTION_PAUSE }
+        val resumeIntent = Intent(this, TrackingService::class.java).apply { action = ACTION_RESUME }
+        val stopIntent = Intent(this, TrackingService::class.java).apply { action = ACTION_STOP }
+        val pausePi = PendingIntent.getService(this, 1, pauseIntent, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+        val resumePi = PendingIntent.getService(this, 2, resumeIntent, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
+        val stopPi = PendingIntent.getService(this, 3, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= 23) PendingIntent.FLAG_IMMUTABLE else 0))
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentTitle(getString(R.string.app_name))
@@ -155,6 +209,9 @@ class TrackingService : Service() {
             .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .addAction(0, getString(R.string.action_pause), pausePi)
+            .addAction(0, getString(R.string.action_resume), resumePi)
+            .addAction(0, getString(R.string.action_stop), stopPi)
             .build()
     }
 
